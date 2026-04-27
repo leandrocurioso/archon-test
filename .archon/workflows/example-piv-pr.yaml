@@ -1,0 +1,132 @@
+# ═══════════════════════════════════════════════════════════════════════════
+# example-piv-pr.yaml — minimal end-to-end Archon workflow.
+#
+# A workflow is a DAG of nodes. Archon executes it node by node, in dependency
+# order. Each node is one of three flavours:
+#
+#   1. AI node      — runs a markdown prompt from .archon/commands/ in a fresh
+#                     Claude Code session, full tool access.
+#   2. Bash node    — runs a shell command. Deterministic, no model.
+#   3. Loop node    — wraps a prompt and repeats until a sentinel is emitted
+#                     (ALL_TASKS_COMPLETE, APPROVED, ...) or max_iterations.
+#
+# Every node has an isolated "context": with `context: fresh` Archon spins up a
+# brand-new Claude session with no memory of earlier nodes. State that needs to
+# survive across nodes is written to files under $ARTIFACTS_DIR (a per-run
+# directory provided by Archon). This is *the* mental model — treat the file
+# system as the workflow's shared memory.
+#
+# The whole run happens inside an isolated git worktree on a fresh branch, so
+# you can fire-and-forget and run several workflows in parallel.
+# ═══════════════════════════════════════════════════════════════════════════
+
+name: example-piv-pr
+description: |
+  Use when: You want to learn how Archon stitches the 5 phases together.
+  Input:    A free-form feature description, e.g. "add a shout() function"
+  Output:   A PR with the implementation, validation log, and review notes.
+
+  Phases:
+    0. PLAN       — explore the codebase, write $ARTIFACTS_DIR/plan.md
+    1. IMPLEMENT  — execute the plan, edit code, commit
+    2. VALIDATE   — run validate.sh; if it fails, loop back into IMPLEMENT
+    3. REVIEW     — read the diff, write $ARTIFACTS_DIR/review.md
+    4. PR         — push branch, open the PR, attach artifacts
+
+  NOT for: bug fixes (use archon-fix-github-issue), refactors (archon-architect),
+  or executing existing plans (archon-plan-to-pr).
+
+# ───────────────────────────────────────────────────────────────────────────
+# nodes — the DAG. Order in the file is just for readability; real execution
+# order is decided by `depends_on:`. Nodes with no dependency between them run
+# in parallel.
+# ───────────────────────────────────────────────────────────────────────────
+nodes:
+
+  # ═════════════════════════════════════════════════════════════════════════
+  # PHASE 0 — PLAN
+  # The agent explores the codebase and writes a plan to $ARTIFACTS_DIR/plan.md.
+  # No code is changed in this phase. Splitting plan from implement is the
+  # whole point of Archon: review the plan before burning tokens on a 30-file
+  # diff that goes the wrong way.
+  # ═════════════════════════════════════════════════════════════════════════
+  - id: plan
+    # `command:` points at .archon/commands/example-plan.md (extension implied).
+    # That markdown file is the system prompt for this AI node.
+    command: example-plan
+    # No depends_on => this node is the entry point. The user's input
+    # ("add a shout() function") arrives as $ARGUMENTS inside the prompt.
+    context: fresh
+
+  # ═════════════════════════════════════════════════════════════════════════
+  # PHASE 1 — IMPLEMENT
+  # A loop node. We keep iterating until the AI prints the sentinel
+  # ALL_TASKS_COMPLETE — meaning every task in plan.md has been ticked off.
+  #
+  # Why a loop? Because a single Claude session has a finite context window.
+  # `fresh_context: true` re-reads the plan + diff each iteration, so context
+  # stays small and the model doesn't drift.
+  # ═════════════════════════════════════════════════════════════════════════
+  - id: implement
+    depends_on: [plan]
+    # A bigger model with extended thinking is worth it here.
+    model: claude-opus-4-6[1m]
+    loop:
+      command: example-implement
+      until: ALL_TASKS_COMPLETE   # sentinel the prompt is told to emit when done
+      max_iterations: 10           # hard stop — protects against runaway loops
+      fresh_context: true          # new Claude session each iteration
+
+  # ═════════════════════════════════════════════════════════════════════════
+  # PHASE 2 — VALIDATE
+  # Two sub-nodes:
+  #   2a. validate-bash  — deterministic gate (typecheck + tests + lint).
+  #                        If it fails, validate-fix runs. If it passes, we
+  #                        skip straight to review.
+  #   2b. validate-fix   — only triggers on bash failure (`when:` condition).
+  #                        AI loop that keeps editing until validate.sh passes.
+  # ═════════════════════════════════════════════════════════════════════════
+  - id: validate-bash
+    depends_on: [implement]
+    # Bash node — no AI. Exit code drives the next node. stdout/stderr are
+    # captured into the run log automatically.
+    bash: ./validate.sh
+
+  - id: validate-fix
+    depends_on: [validate-bash]
+    # `when:` runs this node only if the predecessor failed. If validate-bash
+    # passes, this node is skipped entirely and `review` runs unblocked.
+    when: validate-bash.failed
+    loop:
+      command: example-validate
+      until: VALIDATION_PASSED
+      max_iterations: 5
+      fresh_context: true
+
+  # ═════════════════════════════════════════════════════════════════════════
+  # PHASE 3 — CODE REVIEW
+  # AI re-reads the diff + plan and writes review.md. It's not asked to fix
+  # things; that's a separate step. Fan-out into several review agents (security,
+  # tests, docs, ...) is how the default archon-idea-to-pr workflow scales this
+  # — kept simple here.
+  #
+  # `trigger_rule: all_success` is the default — review runs only if validation
+  # ultimately passed. Other options: `one_success`, `all_done`, `none_failed`.
+  # ═════════════════════════════════════════════════════════════════════════
+  - id: review
+    # depends on whichever validation path won. `all_done` lets this run once
+    # both upstream nodes have settled (success OR skipped OR failed).
+    depends_on: [validate-bash, validate-fix]
+    trigger_rule: all_done
+    command: example-review
+    context: fresh
+
+  # ═════════════════════════════════════════════════════════════════════════
+  # PHASE 4 — PR CREATION
+  # Push the branch, open the PR, paste plan.md + review.md into the body.
+  # The agent uses `gh` CLI; Archon already authenticated it during setup.
+  # ═════════════════════════════════════════════════════════════════════════
+  - id: create-pr
+    depends_on: [review]
+    command: example-create-pr
+    context: fresh

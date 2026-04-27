@@ -1,0 +1,4 @@
+node_modules/
+.archon-artifacts/
+*.log
+bun.lockb
