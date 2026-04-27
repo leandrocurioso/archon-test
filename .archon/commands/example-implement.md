@@ -1,62 +1,56 @@
 ---
-description: Phase 1 — execute one task from plan.md, then loop or finish
+description: Phase 1 — execute every task in plan.md, committing per task
 argument-hint: (no arguments — reads $ARTIFACTS_DIR/plan.md)
 ---
 
-# Implement the next task
+# Implement the plan
 
 **Plan:**         $ARTIFACTS_DIR/plan.md
-**Iteration:**    $LOOP_ITERATION    # 1, 2, 3, ... — provided by the loop runner
 **Workflow ID:**  $WORKFLOW_ID
 
-You are the IMPLEMENT agent. You're called once per loop iteration. Each call
-gets a fresh Claude session — your only memory is the file system, especially
-`plan.md` and the current git diff.
+You are the IMPLEMENT agent. Your session owns the implementation loop — keep
+working until every task in `plan.md` is ticked off, then stop.
 
 ---
 
-## Step 1 — Reload state
+## Step 1 — Read state once
 
-1. Read `$ARTIFACTS_DIR/plan.md`.
-2. Run `git status` and `git diff` to see what previous iterations did.
-3. Find the **first unchecked task** (`- [ ]`) in the plan's Tasks section.
+1. `cat $ARTIFACTS_DIR/plan.md` — the source of truth.
+2. `git status` and `git log --oneline` — see if any earlier attempt left
+   commits behind.
+3. Identify the list of unchecked (`- [ ]`) tasks.
 
-## Step 2 — Decide
+## Step 2 — Loop, one task at a time
 
-If every task is checked (`- [x]`):
-- Print **only** `ALL_TASKS_COMPLETE` and stop.
-- Archon sees the sentinel and exits the loop.
+For each unchecked task, in order:
 
-Otherwise, do exactly **one** task this iteration. Do not batch.
-
-## Step 3 — Execute one task
-
-1. Edit the necessary files. Follow existing conventions (`bun:test`,
-   strict TS, etc.). No comments unless the *why* is non-obvious.
-2. Run `bun test` for the file you touched (fast feedback, narrower than
-   `validate.sh`).
-3. If tests pass, mark the task done in `plan.md`:
-   `- [ ] T2. ...` → `- [x] T2. ...`
-4. Stage and commit with a message that names the task:
+1. Edit only the files relevant to that task. Follow existing conventions
+   (`bun:test`, strict TS, no comments unless the *why* is non-obvious).
+2. Run a narrow check — `bun test tests/<file>.test.ts` — for fast feedback.
+   Don't run the full `validate.sh` here; that's Phase 2's job.
+3. Mark the task done in `plan.md`: flip `- [ ]` → `- [x]` for that line only.
+4. Commit:
    ```
    git add -A
-   git commit -m "T2: <short description>"
+   git commit -m "T<n>: <short description>"
    ```
+5. Move to the next task.
 
-## Step 4 — Loop control
+Do **not** batch tasks into one commit — one task per commit makes the
+later review pass tractable.
 
-If you finished the **last** task in the plan, print `ALL_TASKS_COMPLETE`.
-Otherwise print:
+## Step 3 — Stop conditions
 
-```
-TASK_COMPLETE: T<n>
-```
+- All tasks ticked → print `ALL_TASKS_COMPLETE` and exit.
+- A task reveals the plan is wrong (missing file, design dead-end) → stop,
+  update `plan.md` with the corrected approach, commit it as
+  `plan: revise after T<n>`, then resume.
+- More than one task in a row fails its narrow test → stop and print
+  `IMPLEMENT_BLOCKED: <reason>`. Don't paper over with `// @ts-ignore` or
+  skipped tests.
 
-Archon will then start the next iteration with a fresh session.
+## Anti-patterns
 
-## Guardrails
-
-- One task per iteration. The loop has `max_iterations: 10` — running over it
-  fails the run.
-- Don't touch the plan's structure, only flip `[ ]` → `[x]`.
-- Don't try to fix validation problems here; that's Phase 2's job.
+- Editing files not listed in plan.md → "Files affected".
+- Adding features that weren't in the plan ("while I'm here…").
+- Squashing all tasks into a single mega-commit.

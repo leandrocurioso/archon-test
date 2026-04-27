@@ -30,7 +30,8 @@ archon-test/
 
 ## How an Archon run works (mental model)
 
-1. You ask the agent: `Use the example-piv-pr workflow to add a "shout" mode to greet`.
+1. You run `archon workflow run example-piv-pr "add a shout mode to greet"`
+   (or ask the agent in chat: `Use the example-piv-pr workflow to ...`).
 2. Archon picks `.archon/workflows/example-piv-pr.yaml` and creates an isolated
    git worktree on a branch like `archon/task-shout-mode`.
 3. It walks the DAG node by node. Each node is one of:
@@ -59,10 +60,10 @@ bun install
 archon workflow list | grep example-piv-pr
 
 # 3. Run it. The argument becomes $ARGUMENTS in the plan command.
-archon run example-piv-pr "Add a shout(name) function that returns the greeting in uppercase"
+archon workflow run example-piv-pr "Add a shout(name) function that returns the greeting in uppercase"
 
 # 4. Watch it
-archon run watch    # or open the Web UI
+archon workflow status    # or open the Web UI with `archon serve`
 ```
 
 When it finishes you'll get a PR URL with the implementation, validation log,

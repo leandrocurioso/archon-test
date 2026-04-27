@@ -2,19 +2,25 @@
 # example-piv-pr.yaml — minimal end-to-end Archon workflow.
 #
 # A workflow is a DAG of nodes. Archon executes it node by node, in dependency
-# order. Each node is one of three flavours:
+# order. Each node is one of two flavours:
 #
-#   1. AI node      — runs a markdown prompt from .archon/commands/ in a fresh
-#                     Claude Code session, full tool access.
-#   2. Bash node    — runs a shell command. Deterministic, no model.
-#   3. Loop node    — wraps a prompt and repeats until a sentinel is emitted
-#                     (ALL_TASKS_COMPLETE, APPROVED, ...) or max_iterations.
+#   1. AI node    — `command:` points at a markdown prompt in .archon/commands/.
+#                   Archon runs it in a fresh Claude Code session with full
+#                   tool access. The prompt itself decides whether to iterate
+#                   internally (most default workflows do this — the model is
+#                   smart enough to loop "next pending task" by itself).
+#   2. Bash node  — `bash:` runs a shell command. Deterministic, no model.
+#                   Exit code drives downstream `when:` conditions.
 #
-# Every node has an isolated "context": with `context: fresh` Archon spins up a
-# brand-new Claude session with no memory of earlier nodes. State that needs to
-# survive across nodes is written to files under $ARTIFACTS_DIR (a per-run
-# directory provided by Archon). This is *the* mental model — treat the file
-# system as the workflow's shared memory.
+# (Archon also supports a `loop:` wrapper that re-invokes a node with fresh
+# context until a sentinel is printed. It requires an inline `prompt:` — you
+# can't combine `loop:` with `command:`. We keep things simple here and put
+# iteration *inside* the command, mirroring archon-implement-tasks etc.)
+#
+# `context: fresh` spins up a brand-new Claude session with no memory of
+# earlier nodes. State that needs to survive across nodes is written to files
+# under $ARTIFACTS_DIR (a per-run directory provided by Archon). This is *the*
+# mental model — treat the file system as the workflow's shared memory.
 #
 # The whole run happens inside an isolated git worktree on a fresh branch, so
 # you can fire-and-forget and run several workflows in parallel.
@@ -60,22 +66,18 @@ nodes:
 
   # ═════════════════════════════════════════════════════════════════════════
   # PHASE 1 — IMPLEMENT
-  # A loop node. We keep iterating until the AI prints the sentinel
-  # ALL_TASKS_COMPLETE — meaning every task in plan.md has been ticked off.
-  #
-  # Why a loop? Because a single Claude session has a finite context window.
-  # `fresh_context: true` re-reads the plan + diff each iteration, so context
-  # stays small and the model doesn't drift.
+  # The command itself iterates: it reads plan.md, picks the first unchecked
+  # task, edits + commits, then loops to the next task within the same session
+  # until every task is ticked off. This mirrors archon-implement-tasks in the
+  # default workflows — letting the model own the loop is simpler than a
+  # workflow-level `loop:` and keeps related context in one session.
   # ═════════════════════════════════════════════════════════════════════════
   - id: implement
+    command: example-implement
     depends_on: [plan]
+    context: fresh
     # A bigger model with extended thinking is worth it here.
-    model: claude-opus-4-6[1m]
-    loop:
-      command: example-implement
-      until: ALL_TASKS_COMPLETE   # sentinel the prompt is told to emit when done
-      max_iterations: 10           # hard stop — protects against runaway loops
-      fresh_context: true          # new Claude session each iteration
+    model: claude-opus-4-6[5m]
 
   # ═════════════════════════════════════════════════════════════════════════
   # PHASE 2 — VALIDATE
@@ -84,7 +86,8 @@ nodes:
   #                        If it fails, validate-fix runs. If it passes, we
   #                        skip straight to review.
   #   2b. validate-fix   — only triggers on bash failure (`when:` condition).
-  #                        AI loop that keeps editing until validate.sh passes.
+  #                        AI session that reads the validation log and edits
+  #                        until ./validate.sh exits 0.
   # ═════════════════════════════════════════════════════════════════════════
   - id: validate-bash
     depends_on: [implement]
@@ -97,11 +100,8 @@ nodes:
     # `when:` runs this node only if the predecessor failed. If validate-bash
     # passes, this node is skipped entirely and `review` runs unblocked.
     when: validate-bash.failed
-    loop:
-      command: example-validate
-      until: VALIDATION_PASSED
-      max_iterations: 5
-      fresh_context: true
+    command: example-validate
+    context: fresh
 
   # ═════════════════════════════════════════════════════════════════════════
   # PHASE 3 — CODE REVIEW
@@ -110,12 +110,12 @@ nodes:
   # tests, docs, ...) is how the default archon-idea-to-pr workflow scales this
   # — kept simple here.
   #
-  # `trigger_rule: all_success` is the default — review runs only if validation
-  # ultimately passed. Other options: `one_success`, `all_done`, `none_failed`.
+  # `trigger_rule: all_done` lets this run once both upstream nodes have
+  # settled (success OR skipped OR failed). Default is `all_success`, which
+  # would block review when validate-fix is skipped. Other options:
+  # `one_success`, `none_failed`.
   # ═════════════════════════════════════════════════════════════════════════
   - id: review
-    # depends on whichever validation path won. `all_done` lets this run once
-    # both upstream nodes have settled (success OR skipped OR failed).
     depends_on: [validate-bash, validate-fix]
     trigger_rule: all_done
     command: example-review
